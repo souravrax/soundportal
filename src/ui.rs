@@ -1,35 +1,34 @@
 use crate::audio::{AudioSnapshot, BluetoothDeviceView, DetectedDevice};
 use crate::config::{AppConfig, BackdropStyle, SignalMode, WaveformKind, set_launch_at_startup};
 use crate::{PortalRuntime, apply_backdrop};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, MouseButton, Render, SharedString, Window, WindowControlArea, div, prelude::*, px,
 };
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
-    Speakers = 0,
-    BoatBt = 1,
-    Settings = 2,
+enum MainTab {
+    Devices = 0,
+    Settings = 1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BtFilter {
-    BoatOnly = 0,
-    AudioOnly = 1,
-    AllPaired = 2,
+enum DeviceViewFilter {
+    Active,
+    Boat,
+    AllBluetooth,
 }
 
 pub struct PortalView {
-    tab: ActiveTab,
-    bt_filter: BtFilter,
+    tab: MainTab,
+    filter: DeviceViewFilter,
     snapshot: AudioSnapshot,
 }
 
@@ -37,7 +36,6 @@ impl PortalView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = cx.global::<PortalRuntime>().engine.snapshot();
 
-        // Keep OS Dark/Light appearance synced without adding any window tint.
         cx.observe_window_appearance(window, |_this, window, cx| {
             let backdrop = cx.global::<PortalRuntime>().config.backdrop;
             apply_backdrop(backdrop, window, cx);
@@ -61,8 +59,8 @@ impl PortalView {
         .detach();
 
         Self {
-            tab: ActiveTab::Speakers,
-            bt_filter: BtFilter::AudioOnly,
+            tab: MainTab::Devices,
+            filter: DeviceViewFilter::Active,
             snapshot,
         }
     }
@@ -168,147 +166,179 @@ impl PortalView {
                 window.start_window_move();
             })
             .child(
-                TabBar::new("portal-tabs")
+                TabBar::new("main-tabs")
                     .segmented()
                     .xsmall()
                     .selected_index(self.tab as usize)
                     .on_click(cx.listener(|view, ix: &usize, _, cx| {
-                        view.tab = match ix {
-                            0 => ActiveTab::Speakers,
-                            1 => ActiveTab::BoatBt,
-                            _ => ActiveTab::Settings,
+                        view.tab = if *ix == 0 {
+                            MainTab::Devices
+                        } else {
+                            MainTab::Settings
                         };
                         cx.notify();
                     }))
-                    .child(Tab::new().label("Speakers"))
-                    .child(Tab::new().label("boAt / BT"))
+                    .child(Tab::new().label("Devices"))
                     .child(Tab::new().label("Settings")),
             )
             .child(
                 h_flex()
-                    .gap_1()
                     .items_center()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(status_tag),
             )
     }
 
-    fn render_speakers_tab(&self, cfg: &AppConfig, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_devices_tab(&self, cfg: &AppConfig, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter_bar = h_flex()
+            .justify_between()
+            .items_center()
+            .px_3()
+            .py_1p5()
+            .child(
+                ButtonGroup::new("dev-filter")
+                    .outline()
+                    .xsmall()
+                    .child(
+                        Button::new("flt-active")
+                            .label("Active")
+                            .selected(self.filter == DeviceViewFilter::Active),
+                    )
+                    .child(
+                        Button::new("flt-boat")
+                            .label(format!("boAt ({})", self.snapshot.boat_count))
+                            .selected(self.filter == DeviceViewFilter::Boat),
+                    )
+                    .child(
+                        Button::new("flt-bt")
+                            .label("All BT")
+                            .selected(self.filter == DeviceViewFilter::AllBluetooth),
+                    )
+                    .on_click(cx.listener(|view, clicks: &Vec<usize>, _, cx| {
+                        if clicks.contains(&0) {
+                            view.filter = DeviceViewFilter::Active;
+                        } else if clicks.contains(&1) {
+                            view.filter = DeviceViewFilter::Boat;
+                        } else if clicks.contains(&2) {
+                            view.filter = DeviceViewFilter::AllBluetooth;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("btn-pulse-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Pulse")
+                            .on_click(|_, _, cx| {
+                                cx.global::<PortalRuntime>().engine.pulse_all();
+                            }),
+                    )
+                    .child(
+                        Button::new("btn-scan")
+                            .ghost()
+                            .xsmall()
+                            .label("Scan")
+                            .on_click(|_, _, cx| {
+                                cx.global::<PortalRuntime>().engine.refresh_now();
+                            }),
+                    ),
+            );
+
         let mut rows = v_flex().w_full();
-
-        if self.snapshot.devices.is_empty() {
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No output devices found."),
-            );
-        } else {
-            for (idx, dev) in self.snapshot.devices.iter().enumerate() {
-                if idx > 0 {
-                    rows = rows.child(Separator::horizontal());
+        match self.filter {
+            DeviceViewFilter::Active => {
+                if self.snapshot.devices.is_empty() {
+                    rows = rows.child(empty_row("No active output devices found.", cx));
+                } else {
+                    for (idx, dev) in self.snapshot.devices.iter().enumerate() {
+                        if idx > 0 {
+                            rows = rows.child(Separator::horizontal());
+                        }
+                        rows = rows.child(self.render_speaker_row(idx, dev, cfg, cx));
+                    }
                 }
-                rows = rows.child(self.render_speaker_row(idx, dev, cfg, cx));
-            }
-        }
 
-        if !self.snapshot.offline_kept_devices.is_empty() {
-            rows = rows.child(Separator::horizontal()).child(
-                div()
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Waiting to reconnect"),
-            );
-            for (idx, saved) in self.snapshot.offline_kept_devices.iter().enumerate() {
-                let forget_label = saved.clone();
-                rows = rows.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_1p5()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(saved.clone()),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("forget-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .label("Remove")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.forget_offline(forget_label.clone(), cx);
-                                })),
-                        ),
-                );
+                if !self.snapshot.offline_kept_devices.is_empty() {
+                    rows = rows.child(Separator::horizontal()).child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Waiting to reconnect"),
+                    );
+                    for (idx, saved) in self.snapshot.offline_kept_devices.iter().enumerate() {
+                        let forget_label = saved.clone();
+                        rows = rows.child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(saved.clone()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("forget-{idx}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Remove")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.forget_offline(forget_label.clone(), cx);
+                                        })),
+                                ),
+                        );
+                    }
+                }
+            }
+            DeviceViewFilter::Boat | DeviceViewFilter::AllBluetooth => {
+                let filtered: Vec<&BluetoothDeviceView> = self
+                    .snapshot
+                    .bt_devices
+                    .iter()
+                    .filter(|d| match self.filter {
+                        DeviceViewFilter::Boat => d.info.is_boat,
+                        DeviceViewFilter::AllBluetooth => d.info.is_audio || d.info.is_boat,
+                        DeviceViewFilter::Active => false,
+                    })
+                    .collect();
+
+                if filtered.is_empty() {
+                    rows = rows.child(empty_row("No paired Bluetooth devices found.", cx));
+                } else {
+                    for (idx, bt) in filtered.into_iter().enumerate() {
+                        if idx > 0 {
+                            rows = rows.child(Separator::horizontal());
+                        }
+                        rows = rows.child(self.render_bt_row(idx, bt, cx));
+                    }
+                }
             }
         }
 
         v_flex()
             .flex_1()
             .overflow_hidden()
+            .child(filter_bar)
+            .child(Separator::horizontal())
             .child(
                 div()
-                    .id("speakers-scroll")
+                    .id("devices-scroll")
                     .flex_1()
                     .overflow_y_scroll()
                     .child(rows),
-            )
-            .child(Separator::horizontal())
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .px_3()
-                    .py_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(match cfg.signal_mode {
-                                SignalMode::Pulse => format!(
-                                    "{} • {}s",
-                                    cfg.waveform.label(),
-                                    cfg.pulse_interval_secs
-                                ),
-                                SignalMode::Continuous => {
-                                    format!("Continuous • {}", cfg.waveform.label())
-                                }
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("btn-pulse-all")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Pulse")
-                                    .on_click(|_, _, cx| {
-                                        cx.global::<PortalRuntime>().engine.pulse_all();
-                                    }),
-                            )
-                            .child(
-                                Button::new("btn-scan")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Scan")
-                                    .on_click(|_, _, cx| {
-                                        cx.global::<PortalRuntime>().engine.refresh_now();
-                                    }),
-                            ),
-                    ),
             )
     }
 
@@ -403,83 +433,6 @@ impl PortalView {
             )
     }
 
-    fn render_boat_bt_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let filtered: Vec<&BluetoothDeviceView> = self
-            .snapshot
-            .bt_devices
-            .iter()
-            .filter(|d| match self.bt_filter {
-                BtFilter::BoatOnly => d.info.is_boat,
-                BtFilter::AudioOnly => d.info.is_audio || d.info.is_boat,
-                BtFilter::AllPaired => true,
-            })
-            .collect();
-
-        let mut rows = v_flex().w_full();
-        if filtered.is_empty() {
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No paired Bluetooth devices in this filter."),
-            );
-        } else {
-            for (idx, bt) in filtered.into_iter().enumerate() {
-                if idx > 0 {
-                    rows = rows.child(Separator::horizontal());
-                }
-                rows = rows.child(self.render_bt_row(idx, bt, cx));
-            }
-        }
-
-        v_flex()
-            .flex_1()
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .px_3()
-                    .py_1p5()
-                    .child(
-                        TabBar::new("bt-filter-tabs")
-                            .pill()
-                            .xsmall()
-                            .selected_index(self.bt_filter as usize)
-                            .on_click(cx.listener(|view, ix: &usize, _, cx| {
-                                view.bt_filter = match ix {
-                                    0 => BtFilter::BoatOnly,
-                                    1 => BtFilter::AudioOnly,
-                                    _ => BtFilter::AllPaired,
-                                };
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label(format!("boAt ({})", self.snapshot.boat_count)))
-                            .child(Tab::new().label("Audio"))
-                            .child(Tab::new().label("All")),
-                    )
-                    .child(
-                        Button::new("btn-bt-scan")
-                            .ghost()
-                            .xsmall()
-                            .label("Scan")
-                            .on_click(|_, _, cx| {
-                                cx.global::<PortalRuntime>().engine.refresh_now();
-                            }),
-                    ),
-            )
-            .child(Separator::horizontal())
-            .child(
-                div()
-                    .id("bt-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(rows),
-            )
-    }
-
     fn render_bt_row(
         &self,
         idx: usize,
@@ -543,36 +496,6 @@ impl PortalView {
     }
 
     fn render_settings_tab(&self, cfg: &AppConfig, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode_idx = match cfg.signal_mode {
-            SignalMode::Pulse => 0,
-            SignalMode::Continuous => 1,
-        };
-        let wf_idx = match cfg.waveform {
-            WaveformKind::Sine20Hz => 0,
-            WaveformKind::Sine28Hz => 1,
-            WaveformKind::BrownNoise => 2,
-        };
-        let interval_idx = match cfg.pulse_interval_secs {
-            0..=45 => 0,
-            46..=90 => 1,
-            91..=150 => 2,
-            _ => 3,
-        };
-        let gain_idx = if cfg.amplitude <= 0.008 {
-            0
-        } else if cfg.amplitude <= 0.022 {
-            1
-        } else {
-            2
-        };
-        let backdrop_idx = match cfg.backdrop {
-            BackdropStyle::Native => 0,
-            BackdropStyle::MicaAlt => 1,
-            BackdropStyle::Blur => 2,
-            BackdropStyle::Clear => 3,
-            BackdropStyle::Opaque => 4,
-        };
-
         div()
             .id("settings-scroll")
             .flex_1()
@@ -596,78 +519,131 @@ impl PortalView {
                     .child(Separator::horizontal())
                     .child(setting_row(
                         "Mode",
-                        TabBar::new("set-mode")
-                            .segmented()
+                        ButtonGroup::new("set-mode")
+                            .outline()
                             .xsmall()
-                            .selected_index(mode_idx)
-                            .on_click(cx.listener(|view, ix: &usize, _, cx| {
-                                let mode = if *ix == 0 {
+                            .child(
+                                Button::new("m-pulse")
+                                    .label("Pulse")
+                                    .selected(cfg.signal_mode == SignalMode::Pulse),
+                            )
+                            .child(
+                                Button::new("m-cont")
+                                    .label("Continuous")
+                                    .selected(cfg.signal_mode == SignalMode::Continuous),
+                            )
+                            .on_click(cx.listener(|view, clicks: &Vec<usize>, _, cx| {
+                                let mode = if clicks.contains(&0) {
                                     SignalMode::Pulse
                                 } else {
                                     SignalMode::Continuous
                                 };
                                 view.sync_config(cx, |c| c.signal_mode = mode);
-                            }))
-                            .child(Tab::new().label("Pulse"))
-                            .child(Tab::new().label("Continuous")),
+                            })),
                     ))
                     .child(setting_row(
                         "Signal",
-                        TabBar::new("set-wf")
-                            .segmented()
+                        ButtonGroup::new("set-wf")
+                            .outline()
                             .xsmall()
-                            .selected_index(wf_idx)
-                            .on_click(cx.listener(|view, ix: &usize, _, cx| {
-                                let wf = match ix {
-                                    0 => WaveformKind::Sine20Hz,
-                                    1 => WaveformKind::Sine28Hz,
-                                    _ => WaveformKind::BrownNoise,
+                            .child(
+                                Button::new("wf-20")
+                                    .label("20Hz")
+                                    .selected(cfg.waveform == WaveformKind::Sine20Hz),
+                            )
+                            .child(
+                                Button::new("wf-28")
+                                    .label("28Hz")
+                                    .selected(cfg.waveform == WaveformKind::Sine28Hz),
+                            )
+                            .child(
+                                Button::new("wf-br")
+                                    .label("Brown")
+                                    .selected(cfg.waveform == WaveformKind::BrownNoise),
+                            )
+                            .on_click(cx.listener(|view, clicks: &Vec<usize>, _, cx| {
+                                let wf = if clicks.contains(&0) {
+                                    WaveformKind::Sine20Hz
+                                } else if clicks.contains(&1) {
+                                    WaveformKind::Sine28Hz
+                                } else {
+                                    WaveformKind::BrownNoise
                                 };
                                 view.sync_config(cx, |c| c.waveform = wf);
-                            }))
-                            .child(Tab::new().label("20Hz"))
-                            .child(Tab::new().label("28Hz"))
-                            .child(Tab::new().label("Brown")),
+                            })),
                     ))
                     .when(cfg.signal_mode == SignalMode::Pulse, |el| {
                         el.child(setting_row(
                             "Interval",
-                            TabBar::new("set-int")
-                                .segmented()
+                            ButtonGroup::new("set-int")
+                                .outline()
                                 .xsmall()
-                                .selected_index(interval_idx)
-                                .on_click(cx.listener(|view, ix: &usize, _, cx| {
-                                    let secs = match ix {
-                                        0 => 30,
-                                        1 => 60,
-                                        2 => 120,
-                                        _ => 300,
+                                .child(
+                                    Button::new("i-30")
+                                        .label("30s")
+                                        .selected(cfg.pulse_interval_secs <= 45),
+                                )
+                                .child(
+                                    Button::new("i-60").label("1m").selected(
+                                        cfg.pulse_interval_secs > 45
+                                            && cfg.pulse_interval_secs <= 90,
+                                    ),
+                                )
+                                .child(
+                                    Button::new("i-120").label("2m").selected(
+                                        cfg.pulse_interval_secs > 90
+                                            && cfg.pulse_interval_secs <= 150,
+                                    ),
+                                )
+                                .child(
+                                    Button::new("i-300")
+                                        .label("5m")
+                                        .selected(cfg.pulse_interval_secs > 150),
+                                )
+                                .on_click(cx.listener(|view, clicks: &Vec<usize>, _, cx| {
+                                    let secs = if clicks.contains(&0) {
+                                        30
+                                    } else if clicks.contains(&1) {
+                                        60
+                                    } else if clicks.contains(&2) {
+                                        120
+                                    } else {
+                                        300
                                     };
                                     view.sync_config(cx, |c| c.pulse_interval_secs = secs);
-                                }))
-                                .child(Tab::new().label("30s"))
-                                .child(Tab::new().label("1m"))
-                                .child(Tab::new().label("2m"))
-                                .child(Tab::new().label("5m")),
+                                })),
                         ))
                     })
                     .child(setting_row(
                         "Gain",
-                        TabBar::new("set-gain")
-                            .segmented()
+                        ButtonGroup::new("set-gain")
+                            .outline()
                             .xsmall()
-                            .selected_index(gain_idx)
-                            .on_click(cx.listener(|view, ix: &usize, _, cx| {
-                                let amp = match ix {
-                                    0 => 0.005,
-                                    1 => 0.015,
-                                    _ => 0.030,
+                            .child(
+                                Button::new("g-05")
+                                    .label("0.5%")
+                                    .selected(cfg.amplitude <= 0.008),
+                            )
+                            .child(
+                                Button::new("g-15")
+                                    .label("1.5%")
+                                    .selected(cfg.amplitude > 0.008 && cfg.amplitude <= 0.022),
+                            )
+                            .child(
+                                Button::new("g-30")
+                                    .label("3%")
+                                    .selected(cfg.amplitude > 0.022),
+                            )
+                            .on_click(cx.listener(|view, clicks: &Vec<usize>, _, cx| {
+                                let amp = if clicks.contains(&0) {
+                                    0.005
+                                } else if clicks.contains(&1) {
+                                    0.015
+                                } else {
+                                    0.030
                                 };
                                 view.sync_config(cx, |c| c.amplitude = amp);
-                            }))
-                            .child(Tab::new().label("0.5%"))
-                            .child(Tab::new().label("1.5%"))
-                            .child(Tab::new().label("3%")),
+                            })),
                     ))
                     .child(Separator::horizontal())
                     .child(
@@ -675,26 +651,51 @@ impl PortalView {
                             .gap_1p5()
                             .child(Label::new("Backdrop").text_xs())
                             .child(
-                                TabBar::new("set-backdrop")
-                                    .segmented()
+                                ButtonGroup::new("set-backdrop")
+                                    .outline()
                                     .xsmall()
-                                    .selected_index(backdrop_idx)
-                                    .on_click(cx.listener(|view, ix: &usize, window, cx| {
-                                        let style = match ix {
-                                            0 => BackdropStyle::Native,
-                                            1 => BackdropStyle::MicaAlt,
-                                            2 => BackdropStyle::Blur,
-                                            3 => BackdropStyle::Clear,
-                                            _ => BackdropStyle::Opaque,
-                                        };
-                                        view.sync_config(cx, |c| c.backdrop = style);
-                                        apply_backdrop(style, window, cx);
-                                    }))
-                                    .child(Tab::new().label("Mica"))
-                                    .child(Tab::new().label("Alt"))
-                                    .child(Tab::new().label("Blur"))
-                                    .child(Tab::new().label("Clear"))
-                                    .child(Tab::new().label("Solid")),
+                                    .child(
+                                        Button::new("bg-mica")
+                                            .label("Mica")
+                                            .selected(cfg.backdrop == BackdropStyle::Native),
+                                    )
+                                    .child(
+                                        Button::new("bg-alt")
+                                            .label("Alt")
+                                            .selected(cfg.backdrop == BackdropStyle::MicaAlt),
+                                    )
+                                    .child(
+                                        Button::new("bg-blur")
+                                            .label("Blur")
+                                            .selected(cfg.backdrop == BackdropStyle::Blur),
+                                    )
+                                    .child(
+                                        Button::new("bg-clear")
+                                            .label("Clear")
+                                            .selected(cfg.backdrop == BackdropStyle::Clear),
+                                    )
+                                    .child(
+                                        Button::new("bg-solid")
+                                            .label("Solid")
+                                            .selected(cfg.backdrop == BackdropStyle::Opaque),
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, clicks: &Vec<usize>, window, cx| {
+                                            let style = if clicks.contains(&0) {
+                                                BackdropStyle::Native
+                                            } else if clicks.contains(&1) {
+                                                BackdropStyle::MicaAlt
+                                            } else if clicks.contains(&2) {
+                                                BackdropStyle::Blur
+                                            } else if clicks.contains(&3) {
+                                                BackdropStyle::Clear
+                                            } else {
+                                                BackdropStyle::Opaque
+                                            };
+                                            view.sync_config(cx, |c| c.backdrop = style);
+                                            apply_backdrop(style, window, cx);
+                                        },
+                                    )),
                             ),
                     )
                     .child(Separator::horizontal())
@@ -724,19 +725,16 @@ impl PortalView {
                     ))
                     .child(Separator::horizontal())
                     .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_1p5()
-                            .child(
-                                Button::new("set-quit")
-                                    .danger()
-                                    .xsmall()
-                                    .label("Quit")
-                                    .on_click(|_, _, cx| {
-                                        cx.global::<PortalRuntime>().engine.shutdown();
-                                        cx.quit();
-                                    }),
-                            ),
+                        h_flex().justify_end().child(
+                            Button::new("set-quit")
+                                .danger()
+                                .xsmall()
+                                .label("Quit")
+                                .on_click(|_, _, cx| {
+                                    cx.global::<PortalRuntime>().engine.shutdown();
+                                    cx.quit();
+                                }),
+                        ),
                     ),
             )
     }
@@ -751,9 +749,8 @@ impl Render for PortalView {
             .child(self.render_top_bar(&cfg, cx))
             .child(Separator::horizontal())
             .child(match self.tab {
-                ActiveTab::Speakers => self.render_speakers_tab(&cfg, cx).into_any_element(),
-                ActiveTab::BoatBt => self.render_boat_bt_tab(cx).into_any_element(),
-                ActiveTab::Settings => self.render_settings_tab(&cfg, cx).into_any_element(),
+                MainTab::Devices => self.render_devices_tab(&cfg, cx).into_any_element(),
+                MainTab::Settings => self.render_settings_tab(&cfg, cx).into_any_element(),
             })
     }
 }
@@ -765,6 +762,15 @@ fn setting_row(label: &'static str, control: impl IntoElement) -> impl IntoEleme
         .gap_2()
         .child(Label::new(label).text_xs())
         .child(control)
+}
+
+fn empty_row(msg: &'static str, cx: &gpui_kit::App) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_4()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(msg)
 }
 
 fn format_age(secs: u64) -> String {
