@@ -80,12 +80,13 @@ fn main() {
         });
 
         cx.on_window_closed(|cx, _window_id| {
+            let no_windows = cx.windows().is_empty();
             let should_quit = {
                 let runtime = cx.global_mut::<PortalRuntime>();
-                if cx.windows().is_empty() {
+                if no_windows {
                     runtime.window = None;
                 }
-                cx.windows().is_empty() && !runtime.config.tray_enabled
+                no_windows && !runtime.config.tray_enabled
             };
             if should_quit {
                 cx.global::<PortalRuntime>().engine.shutdown();
@@ -109,7 +110,7 @@ fn main() {
                     // Keep window handle tracked if a single portal window is open.
                     if cx.global::<PortalRuntime>().window.is_none()
                         && let Some(any_win) = cx.windows().into_iter().next()
-                        && let Ok(typed) = any_win.downcast::<PortalView>()
+                        && let Some(typed) = any_win.downcast::<PortalView>()
                     {
                         cx.global_mut::<PortalRuntime>().window = Some(typed);
                     }
