@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod audio;
 mod bluetooth;
@@ -11,8 +11,8 @@ use crate::config::AppConfig;
 use crate::tray::{TrayAction, TrayManager};
 use crate::ui::PortalView;
 use gpui::{
-    App, Bounds, Global, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, prelude::*,
-    px, size,
+    App, Bounds, Global, TitlebarOptions, WindowBounds, WindowDecorations, WindowHandle,
+    WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
 use std::time::Duration;
@@ -38,25 +38,29 @@ fn open_or_focus_portal(cx: &mut App) {
     }
 
     let backdrop = cx.global::<PortalRuntime>().config.backdrop.to_gpui();
-    let bounds = Bounds::centered(None, size(px(430.0), px(590.0)), cx);
+    let bounds = Bounds::centered(None, size(px(430.0), px(570.0)), cx);
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(370.0), px(460.0))),
+        window_min_size: Some(size(px(360.0), px(440.0))),
+        // Native OS titlebar & native minimize/close controls across Windows, macOS, and Linux.
         titlebar: Some(TitlebarOptions {
             title: Some("SoundPortal".into()),
-            appears_transparent: true,
+            appears_transparent: false,
             ..Default::default()
         }),
+        window_decorations: Some(WindowDecorations::Server),
         window_background: backdrop,
         is_movable: true,
         is_resizable: true,
+        is_minimizable: true,
         focus: true,
         show: true,
         ..Default::default()
     };
 
-    cx.open_window(options, |window, cx| {
+    cx.open_window(options, move |window, cx| {
+        window.set_background_appearance(backdrop);
         cx.new(|cx| PortalView::new(window, cx))
     })
     .detach_and_log_err(cx);
@@ -97,7 +101,7 @@ fn main() {
 
         open_or_focus_portal(cx);
 
-        // Poll Windows tray icon clicks & context menu events cleanly on GPUI's loop.
+        // Poll system tray clicks & context menu events cleanly on GPUI's loop.
         cx.spawn(async move |cx| {
             let mut tick: u32 = 0;
             loop {
@@ -107,7 +111,6 @@ fn main() {
                 tick = tick.wrapping_add(1);
 
                 let _ = cx.update(|cx| {
-                    // Keep window handle tracked if a single portal window is open.
                     if cx.global::<PortalRuntime>().window.is_none()
                         && let Some(any_win) = cx.windows().into_iter().next()
                         && let Some(typed) = any_win.downcast::<PortalView>()
@@ -142,7 +145,6 @@ fn main() {
                         }
                     }
 
-                    // Keep tray tooltip fresh every ~3 seconds.
                     if tick % 25 == 0 {
                         let runtime = cx.global::<PortalRuntime>();
                         let snap = runtime.engine.snapshot();

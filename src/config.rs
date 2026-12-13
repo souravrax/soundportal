@@ -50,27 +50,59 @@ impl WaveformKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackdropStyle {
-    Blurred,
-    Mica,
-    Transparent,
+    /// Native OS material: Mica on Windows 11, Vibrancy Blur on macOS & Linux.
+    #[serde(alias = "Mica")]
+    Native,
+    /// Deeper Windows 11 Mica Alt (falls back to native blur on macOS/Linux).
+    MicaAlt,
+    /// Zero-tint Acrylic blur on Windows, Vibrancy Blur on macOS/Linux.
+    #[serde(alias = "Blurred")]
+    Blur,
+    /// Pure alpha transparency.
+    #[serde(alias = "Transparent")]
+    Clear,
+    /// Standard solid native window background.
     Opaque,
 }
 
 impl BackdropStyle {
     pub fn label(self) -> &'static str {
         match self {
-            BackdropStyle::Blurred => "Blurred",
-            BackdropStyle::Mica => "Mica",
-            BackdropStyle::Transparent => "Glass",
+            #[cfg(target_os = "windows")]
+            BackdropStyle::Native => "Mica (Native)",
+            #[cfg(not(target_os = "windows"))]
+            BackdropStyle::Native => "Native Blur",
+            BackdropStyle::MicaAlt => "Mica Alt",
+            BackdropStyle::Blur => "Acrylic Blur",
+            BackdropStyle::Clear => "Clear",
             BackdropStyle::Opaque => "Opaque",
         }
     }
 
     pub fn to_gpui(self) -> WindowBackgroundAppearance {
         match self {
-            BackdropStyle::Blurred => WindowBackgroundAppearance::Blurred,
-            BackdropStyle::Mica => WindowBackgroundAppearance::MicaBackdrop,
-            BackdropStyle::Transparent => WindowBackgroundAppearance::Transparent,
+            BackdropStyle::Native => {
+                #[cfg(target_os = "windows")]
+                {
+                    WindowBackgroundAppearance::MicaBackdrop
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    WindowBackgroundAppearance::Blurred
+                }
+            }
+            BackdropStyle::MicaAlt => {
+                #[cfg(target_os = "windows")]
+                {
+                    WindowBackgroundAppearance::MicaAltBackdrop
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    WindowBackgroundAppearance::Blurred
+                }
+            }
+            BackdropStyle::Blur => WindowBackgroundAppearance::Blurred,
+            BackdropStyle::Clear => WindowBackgroundAppearance::Transparent,
             BackdropStyle::Opaque => WindowBackgroundAppearance::Opaque,
         }
     }
@@ -103,7 +135,7 @@ impl Default for AppConfig {
             pulse_interval_secs: 120,
             pulse_duration_ms: 1500,
             amplitude: 0.015,
-            backdrop: BackdropStyle::Blurred,
+            backdrop: BackdropStyle::Native,
             tray_enabled: true,
             launch_at_startup: false,
         }
