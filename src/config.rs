@@ -1,4 +1,4 @@
-use gpui::WindowBackgroundAppearance;
+use gpui_kit::WindowBackgroundAppearance;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;

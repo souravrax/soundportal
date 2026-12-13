@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui-kit = "0.13.0"
 cpal = "0.18.2"
 tray-icon = "0.28.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -19,3 +18,10 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_System_Registry",
 ] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+opt-level = 2
