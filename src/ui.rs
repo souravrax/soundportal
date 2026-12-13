@@ -1,19 +1,26 @@
-use crate::audio::{AudioSnapshot, DetectedDevice};
+use crate::audio::{AudioSnapshot, BluetoothDeviceView, DetectedDevice};
 use crate::config::{AppConfig, BackdropStyle, SignalMode, WaveformKind, set_launch_at_startup};
 use crate::PortalRuntime;
-use gpui::{
-    App, Context, MouseButton, Render, SharedString, Window, div, prelude::*, px, rgb, rgba,
-};
+use gpui::{Context, MouseButton, Render, SharedString, Window, div, prelude::*, px, rgb, rgba};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Devices,
+    BoatBt,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtFilter {
+    BoatOnly,
+    AudioOnly,
+    AllPaired,
 }
 
 pub struct PortalView {
     tab: ActiveTab,
+    bt_filter: BtFilter,
     snapshot: AudioSnapshot,
     status_notice: Option<String>,
 }
@@ -22,7 +29,6 @@ impl PortalView {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = cx.global::<PortalRuntime>().engine.snapshot();
 
-        // Periodically refresh the UI snapshot every 800ms so pulse timers and new Bluetooth devices show up live.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -41,6 +47,7 @@ impl PortalView {
 
         Self {
             tab: ActiveTab::Devices,
+            bt_filter: BtFilter::AudioOnly,
             snapshot,
             status_notice: None,
         }
@@ -61,14 +68,22 @@ impl PortalView {
         cx.notify();
     }
 
-    fn toggle_device(&mut self, name: String, cx: &mut Context<Self>) {
+    fn toggle_device(
+        &mut self,
+        output_name: String,
+        matched_bt: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         let enabled_now = {
             let runtime = cx.global_mut::<PortalRuntime>();
-            let now_on = runtime.config.toggle_device(&name);
+            let bt_ref = matched_bt
+                .as_ref()
+                .map(|(m, n)| (m.as_str(), n.as_str()));
+            let now_on = runtime.config.toggle_device(&output_name, bt_ref);
             let cfg = runtime.config.clone();
             runtime.engine.update_config(cfg.clone());
             if now_on && cfg.keep_alive_enabled && cfg.signal_mode == SignalMode::Pulse {
-                runtime.engine.pulse_device(name.clone());
+                runtime.engine.pulse_device(output_name.clone());
             }
             let snap = runtime.engine.snapshot();
             runtime
@@ -78,15 +93,61 @@ impl PortalView {
             now_on
         };
         self.status_notice = Some(if enabled_now {
-            format!("Keeping \"{name}\" awake")
+            format!("Keeping \"{output_name}\" awake")
         } else {
-            format!("Stopped keeping \"{name}\" awake")
+            format!("Stopped keeping \"{output_name}\" awake")
+        });
+        cx.notify();
+    }
+
+    fn toggle_bt_device(
+        &mut self,
+        mac: String,
+        bt_name: String,
+        matched_output: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled_now = {
+            let runtime = cx.global_mut::<PortalRuntime>();
+            let now_on = runtime
+                .config
+                .toggle_bt_device(&mac, &bt_name, matched_output.as_deref());
+            let cfg = runtime.config.clone();
+            runtime.engine.update_config(cfg.clone());
+            if now_on
+                && cfg.keep_alive_enabled
+                && cfg.signal_mode == SignalMode::Pulse
+                && let Some(out) = matched_output.clone()
+            {
+                runtime.engine.pulse_device(out);
+            }
+            let snap = runtime.engine.snapshot();
+            runtime
+                .tray
+                .update_status(cfg.keep_alive_enabled, snap.active_kept_count);
+            self.snapshot = snap;
+            now_on
+        };
+        self.status_notice = Some(if enabled_now {
+            format!("Armed \"{bt_name}\" ({mac})")
+        } else {
+            format!("Disarmed \"{bt_name}\" ({mac})")
         });
         cx.notify();
     }
 
     fn forget_offline_device(&mut self, name: String, cx: &mut Context<Self>) {
-        self.sync_config(cx, |cfg| cfg.remove_kept_device(&name));
+        // Extract MAC if formatted as "Name (AA:BB:CC:DD:EE:FF)"
+        let key = if let (Some(open), Some(close)) = (name.rfind('('), name.rfind(')')) {
+            if close > open {
+                name[open + 1..close].to_string()
+            } else {
+                name.clone()
+            }
+        } else {
+            name.clone()
+        };
+        self.sync_config(cx, |cfg| cfg.remove_kept_device(&key));
         self.status_notice = Some(format!("Removed \"{name}\""));
         cx.notify();
     }
@@ -219,8 +280,7 @@ impl PortalView {
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dev_count = self.snapshot.devices.len();
-        let is_devices = self.tab == ActiveTab::Devices;
-        let is_settings = self.tab == ActiveTab::Settings;
+        let bt_count = self.snapshot.bt_devices.len();
 
         div()
             .px_4()
@@ -235,74 +295,78 @@ impl PortalView {
                     .bg(rgba(0x000000_38))
                     .border_1()
                     .border_color(rgba(0xffffff_10))
-                    .child(
-                        div()
-                            .id("tab-devices")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .py(px(6.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .when(is_devices, |s| {
-                                s.bg(rgba(0xffffff_1a))
-                                    .text_color(rgb(0xf8fafc))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff_1e))
-                            })
-                            .when(!is_devices, |s| {
-                                s.text_color(rgb(0x94a3b8))
-                                    .hover(|h| h.text_color(rgb(0xe2e8f0)))
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.tab = ActiveTab::Devices;
-                                cx.notify();
-                            }))
-                            .child("Speakers")
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(rgba(0xffffff_14))
-                                    .text_xs()
-                                    .text_color(rgb(0xcbd5e1))
-                                    .child(format!("{dev_count}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("tab-settings")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .py(px(6.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .when(is_settings, |s| {
-                                s.bg(rgba(0xffffff_1a))
-                                    .text_color(rgb(0xf8fafc))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff_1e))
-                            })
-                            .when(!is_settings, |s| {
-                                s.text_color(rgb(0x94a3b8))
-                                    .hover(|h| h.text_color(rgb(0xe2e8f0)))
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.tab = ActiveTab::Settings;
-                                cx.notify();
-                            }))
-                            .child("Settings"),
-                    ),
+                    .child(self.tab_button(
+                        "tab-devices",
+                        "Speakers",
+                        Some(dev_count),
+                        ActiveTab::Devices,
+                        cx,
+                    ))
+                    .child(self.tab_button(
+                        "tab-boat-bt",
+                        "boAt / BT",
+                        Some(bt_count),
+                        ActiveTab::BoatBt,
+                        cx,
+                    ))
+                    .child(self.tab_button(
+                        "tab-settings",
+                        "Settings",
+                        None,
+                        ActiveTab::Settings,
+                        cx,
+                    )),
             )
+    }
+
+    fn tab_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        count: Option<usize>,
+        target: ActiveTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.tab == target;
+        div()
+            .id(id)
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .py(px(6.0))
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .when(active, |s| {
+                s.bg(rgba(0xffffff_1a))
+                    .text_color(rgb(0xf8fafc))
+                    .border_1()
+                    .border_color(rgba(0xffffff_1e))
+            })
+            .when(!active, |s| {
+                s.text_color(rgb(0x94a3b8))
+                    .hover(|h| h.text_color(rgb(0xe2e8f0)))
+            })
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.tab = target;
+                cx.notify();
+            }))
+            .child(label)
+            .when_some(count, |el, c| {
+                el.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(rgba(0xffffff_14))
+                        .text_xs()
+                        .text_color(rgb(0xcbd5e1))
+                        .child(format!("{c}")),
+                )
+            })
     }
 
     fn render_devices_tab(&self, cfg: &AppConfig, cx: &mut Context<Self>) -> impl IntoElement {
@@ -327,7 +391,7 @@ impl PortalView {
                     .border_color(rgba(0xffffff_10))
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
-                    .child("No audio output devices detected yet. Connect your Bluetooth speaker and hit Refresh."),
+                    .child("No audio output devices detected yet. Connect your Bluetooth speaker and hit Scan."),
             );
         } else {
             for (idx, dev) in self.snapshot.devices.iter().enumerate() {
@@ -356,6 +420,7 @@ impl PortalView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .px_3()
                         .py_2()
                         .rounded_lg()
@@ -364,14 +429,23 @@ impl PortalView {
                         .border_color(rgba(0xffffff_0e))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().size(px(7.0)).rounded_full().bg(rgb(0x475569)))
+                                .child(
+                                    div()
+                                        .size(px(7.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(rgb(0x475569)),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x94a3b8))
+                                        .truncate()
                                         .child(saved_name.clone()),
                                 ),
                         )
@@ -380,6 +454,7 @@ impl PortalView {
                                 .id(SharedString::from(format!("forget-{idx}")))
                                 .px_2()
                                 .py(px(2.0))
+                                .flex_none()
                                 .rounded_md()
                                 .bg(rgba(0xffffff_0c))
                                 .hover(|h| h.bg(rgba(0xef4444_30)).text_color(rgb(0xfecaca)))
@@ -405,7 +480,6 @@ impl PortalView {
             .pb_3()
             .gap_3()
             .child(
-                // Compact status + quick actions strip
                 div()
                     .flex()
                     .items_center()
@@ -474,7 +548,8 @@ impl PortalView {
                                 small_action_btn("btn-refresh", "Scan", false).on_click(
                                     cx.listener(|view, _, _, cx| {
                                         cx.global::<PortalRuntime>().engine.refresh_now();
-                                        view.status_notice = Some("Rescanning audio devices…".into());
+                                        view.status_notice =
+                                            Some("Rescanning audio & Bluetooth devices…".into());
                                         cx.notify();
                                     }),
                                 ),
@@ -504,6 +579,326 @@ impl PortalView {
             })
     }
 
+    fn render_boat_bt_tab(&self, cfg: &AppConfig, cx: &mut Context<Self>) -> impl IntoElement {
+        let filtered: Vec<&BluetoothDeviceView> = self
+            .snapshot
+            .bt_devices
+            .iter()
+            .filter(|d| match self.bt_filter {
+                BtFilter::BoatOnly => d.info.is_boat,
+                BtFilter::AudioOnly => d.info.is_audio || d.info.is_boat,
+                BtFilter::AllPaired => true,
+            })
+            .collect();
+
+        let boat_count = self.snapshot.boat_count;
+        let audio_count = self
+            .snapshot
+            .bt_devices
+            .iter()
+            .filter(|d| d.info.is_audio || d.info.is_boat)
+            .count();
+        let all_count = self.snapshot.bt_devices.len();
+
+        let mut list = div().flex().flex_col().gap_2();
+
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(rgba(0xffffff_08))
+                    .border_1()
+                    .border_color(rgba(0xffffff_10))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("No Bluetooth devices match this filter."),
+            );
+        } else {
+            for (idx, bt) in filtered.into_iter().enumerate() {
+                list = list.child(self.render_bt_card(idx, bt, cfg, cx));
+            }
+        }
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .px_4()
+            .pb_3()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                chip_btn_owned(
+                                    "flt-boat",
+                                    format!("boAt ({boat_count})"),
+                                    self.bt_filter == BtFilter::BoatOnly,
+                                )
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.bt_filter = BtFilter::BoatOnly;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                chip_btn_owned(
+                                    "flt-audio",
+                                    format!("BT Audio ({audio_count})"),
+                                    self.bt_filter == BtFilter::AudioOnly,
+                                )
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.bt_filter = BtFilter::AudioOnly;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                chip_btn_owned(
+                                    "flt-all",
+                                    format!("All ({all_count})"),
+                                    self.bt_filter == BtFilter::AllPaired,
+                                )
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.bt_filter = BtFilter::AllPaired;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        small_action_btn("btn-bt-scan", "Scan", false).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                cx.global::<PortalRuntime>().engine.refresh_now();
+                                view.status_notice =
+                                    Some("Refreshed unique Bluetooth MAC registry".into());
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bt-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .when_some(self.status_notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(rgba(0x10b981_1a))
+                        .border_1()
+                        .border_color(rgba(0x34d399_33))
+                        .text_xs()
+                        .text_color(rgb(0xa7f3d0))
+                        .child(msg),
+                )
+            })
+    }
+
+    fn render_bt_card(
+        &self,
+        idx: usize,
+        bt: &BluetoothDeviceView,
+        cfg: &AppConfig,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_online = bt.matched_output_name.is_some();
+        let active_now = bt.is_kept && is_online && cfg.keep_alive_enabled;
+
+        let mac_for_toggle = bt.info.mac.clone();
+        let name_for_toggle = bt.info.name.clone();
+        let out_for_toggle = bt.matched_output_name.clone();
+        let out_for_pulse = bt.matched_output_name.clone();
+
+        let status_line = if active_now {
+            if bt.is_streaming {
+                "Online • live keep-alive stream".to_string()
+            } else if bt.is_pulsing {
+                "Online • sending sub-audible pulse…".to_string()
+            } else if let Some(secs) = bt.last_pulse_secs_ago {
+                format!(
+                    "Online • last pulse {} ago ({} sent)",
+                    format_age(secs),
+                    bt.pulse_count
+                )
+            } else {
+                "Online • armed & ready".to_string()
+            }
+        } else if bt.is_kept && !is_online {
+            "Armed • will auto-wake when connected".to_string()
+        } else if is_online {
+            "Connected • toggle on to keep awake".to_string()
+        } else {
+            "Paired (offline) • toggle to auto-arm".to_string()
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2p5()
+            .rounded_xl()
+            .bg(if active_now {
+                rgba(0x10b981_18)
+            } else if bt.info.is_boat {
+                rgba(0xf43f5e_12)
+            } else {
+                rgba(0xffffff_08)
+            })
+            .border_1()
+            .border_color(if active_now {
+                rgba(0x34d399_4d)
+            } else if bt.info.is_boat {
+                rgba(0xfb7185_3a)
+            } else {
+                rgba(0xffffff_12)
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(if active_now {
+                                        rgb(0x34d399)
+                                    } else if is_online {
+                                        rgb(0x38bdf8)
+                                    } else if bt.is_kept {
+                                        rgb(0xfbbf24)
+                                    } else {
+                                        rgb(0x475569)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0xf8fafc))
+                                    .truncate()
+                                    .child(bt.info.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(bt.info.is_boat, |el| {
+                                el.child(badge("boAt", rgba(0xf43f5e_30), rgb(0xfda4af)))
+                            })
+                            .child(badge(
+                                &bt.info.mac,
+                                rgba(0xffffff_12),
+                                rgb(0xcbd5e1),
+                            ))
+                            .child(badge(
+                                &bt.info.manufacturer_name,
+                                if bt.info.is_jieli {
+                                    rgba(0xf59e0b_24)
+                                } else {
+                                    rgba(0x38bdf8_20)
+                                },
+                                if bt.info.is_jieli {
+                                    rgb(0xfcd34d)
+                                } else {
+                                    rgb(0x7dd3fc)
+                                },
+                            ))
+                            .when_some(bt.info.bt_version.clone(), |el, ver| {
+                                el.child(badge(&ver, rgba(0xa78bfa_22), rgb(0xc4b5fd)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active_now {
+                                rgb(0xa7f3d0)
+                            } else if is_online {
+                                rgb(0x7dd3fc)
+                            } else {
+                                rgb(0x94a3b8)
+                            })
+                            .child(status_line),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .when_some(out_for_pulse, |el, out_name| {
+                        el.when(bt.is_kept, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("bt-pulse-{idx}")))
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .rounded_md()
+                                    .bg(rgba(0xffffff_10))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff_18))
+                                    .hover(|h| {
+                                        h.bg(rgba(0x34d399_2e)).text_color(rgb(0xecfdf5))
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xcbd5e1))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.global::<PortalRuntime>()
+                                            .engine
+                                            .pulse_device(out_name.clone());
+                                        view.status_notice =
+                                            Some(format!("Pulsed \"{}\"", out_name));
+                                        cx.notify();
+                                    }))
+                                    .child("Test"),
+                            )
+                        })
+                    })
+                    .child(
+                        render_toggle(
+                            SharedString::from(format!("toggle-bt-{idx}")),
+                            bt.is_kept,
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.toggle_bt_device(
+                                mac_for_toggle.clone(),
+                                name_for_toggle.clone(),
+                                out_for_toggle.clone(),
+                                cx,
+                            );
+                        })),
+                    ),
+            )
+    }
+
     fn render_device_card(
         &self,
         idx: usize,
@@ -513,6 +908,10 @@ impl PortalView {
     ) -> impl IntoElement {
         let active_now = dev.is_kept && cfg.keep_alive_enabled;
         let toggle_name = dev.name.clone();
+        let matched_bt = dev
+            .mac
+            .clone()
+            .zip(dev.bt_name.clone());
         let pulse_name = dev.name.clone();
 
         let status_line = if let Some(err) = &dev.last_error {
@@ -591,8 +990,12 @@ impl PortalView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
+                            .when(dev.is_boat, |el| {
+                                el.child(badge("boAt", rgba(0xf43f5e_30), rgb(0xfda4af)))
+                            })
                             .child(badge(
                                 &dev.interface_label,
                                 if dev.is_bluetooth {
@@ -606,6 +1009,9 @@ impl PortalView {
                                     rgb(0x94a3b8)
                                 },
                             ))
+                            .when_some(dev.mac.clone(), |el, mac| {
+                                el.child(badge(&mac, rgba(0xffffff_10), rgb(0xcbd5e1)))
+                            })
                             .when(dev.is_default, |el| {
                                 el.child(badge("Default", rgba(0xa78bfa_22), rgb(0xc4b5fd)))
                             })
@@ -666,7 +1072,7 @@ impl PortalView {
                             dev.is_kept,
                         )
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.toggle_device(toggle_name.clone(), cx);
+                            view.toggle_device(toggle_name.clone(), matched_bt.clone(), cx);
                         })),
                     ),
             )
@@ -711,7 +1117,6 @@ impl PortalView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    // 1. Keep-Alive Signal Mode
                     .child(
                         settings_card("Keep-Alive Mode")
                             .child(
@@ -738,7 +1143,6 @@ impl PortalView {
                                     .child(cfg.signal_mode.description()),
                             ),
                     )
-                    // 2. Waveform, Interval & Strength
                     .child(
                         settings_card("Signal Tuning")
                             .child(
@@ -818,7 +1222,6 @@ impl PortalView {
                                     .child("Tip: Keep Windows volume above 50% and adjust loudness on the speaker so the bar reliably senses the sub-bass pulse."),
                             ),
                     )
-                    // 3. Window Appearance
                     .child(
                         settings_card("Window Backdrop").child(
                             div().flex().flex_wrap().gap_1p5().children(
@@ -839,7 +1242,6 @@ impl PortalView {
                             ),
                         ),
                     )
-                    // 4. Tray & Startup
                     .child(
                         settings_card("System & Tray")
                             .child(
@@ -876,11 +1278,7 @@ impl PortalView {
                                         ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .h(px(1.0))
-                                    .bg(rgba(0xffffff_0e)),
-                            )
+                            .child(div().h(px(1.0)).bg(rgba(0xffffff_0e)))
                             .child(
                                 div()
                                     .flex()
@@ -927,7 +1325,6 @@ impl PortalView {
                                     ),
                             ),
                     )
-                    // 5. Footer + Quit
                     .child(
                         div()
                             .flex()
@@ -1026,6 +1423,7 @@ impl Render for PortalView {
             .child(self.render_tabs(cx))
             .child(match self.tab {
                 ActiveTab::Devices => self.render_devices_tab(&cfg, cx).into_any_element(),
+                ActiveTab::BoatBt => self.render_boat_bt_tab(&cfg, cx).into_any_element(),
                 ActiveTab::Settings => self.render_settings_tab(&cfg, cx).into_any_element(),
             })
     }
@@ -1069,7 +1467,11 @@ fn badge(text: &str, bg: gpui::Rgba, fg: gpui::Rgba) -> impl IntoElement {
         .child(text.to_string())
 }
 
-fn small_action_btn(id: &'static str, label: &'static str, highlight: bool) -> gpui::Stateful<gpui::Div> {
+fn small_action_btn(
+    id: &'static str,
+    label: &'static str,
+    highlight: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px_2()
@@ -1093,9 +1495,13 @@ fn small_action_btn(id: &'static str, label: &'static str, highlight: bool) -> g
         .child(label)
 }
 
-fn chip_btn(
-    id: SharedString,
-    label: &'static str,
+fn chip_btn(id: SharedString, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    chip_btn_owned(id, label.to_string(), selected)
+}
+
+fn chip_btn_owned(
+    id: impl Into<gpui::ElementId>,
+    label: String,
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()

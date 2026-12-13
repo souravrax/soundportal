@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBtDevice {
+    pub mac: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignalMode {
     Pulse,
@@ -74,6 +80,7 @@ impl BackdropStyle {
 #[serde(default)]
 pub struct AppConfig {
     pub kept_devices: Vec<String>,
+    pub kept_bt_devices: Vec<SavedBtDevice>,
     pub keep_alive_enabled: bool,
     pub signal_mode: SignalMode,
     pub waveform: WaveformKind,
@@ -89,6 +96,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             kept_devices: Vec::new(),
+            kept_bt_devices: Vec::new(),
             keep_alive_enabled: true,
             signal_mode: SignalMode::Pulse,
             waveform: WaveformKind::Sine20Hz,
@@ -131,21 +139,101 @@ impl AppConfig {
         }
     }
 
-    pub fn is_device_kept(&self, name: &str) -> bool {
-        self.kept_devices.iter().any(|d| d.eq_ignore_ascii_case(name))
-    }
-
-    pub fn toggle_device(&mut self, name: &str) -> bool {
-        if let Some(idx) = self
+    pub fn is_device_kept(&self, output_name: &str, matched_mac: Option<&str>) -> bool {
+        if let Some(mac) = matched_mac
+            && self
+                .kept_bt_devices
+                .iter()
+                .any(|b| b.mac.eq_ignore_ascii_case(mac))
+        {
+            return true;
+        }
+        if self
             .kept_devices
             .iter()
-            .position(|d| d.eq_ignore_ascii_case(name))
+            .any(|d| d.eq_ignore_ascii_case(output_name))
+        {
+            return true;
+        }
+        let lower_out = output_name.to_lowercase();
+        self.kept_bt_devices.iter().any(|b| {
+            let bt_lower = b.name.to_lowercase();
+            bt_lower.len() >= 3 && lower_out.contains(&bt_lower)
+        })
+    }
+
+    pub fn is_bt_kept(&self, mac: &str, bt_name: &str, matched_output: Option<&str>) -> bool {
+        if self
+            .kept_bt_devices
+            .iter()
+            .any(|b| b.mac.eq_ignore_ascii_case(mac))
+        {
+            return true;
+        }
+        if let Some(out) = matched_output
+            && self.kept_devices.iter().any(|d| d.eq_ignore_ascii_case(out))
+        {
+            return true;
+        }
+        let lower_bt = bt_name.to_lowercase();
+        self.kept_devices
+            .iter()
+            .any(|d| d.to_lowercase().contains(&lower_bt))
+    }
+
+    pub fn toggle_device(&mut self, output_name: &str, matched_bt: Option<(&str, &str)>) -> bool {
+        if let Some((mac, bt_name)) = matched_bt {
+            let was_on = self.is_bt_kept(mac, bt_name, Some(output_name));
+            if was_on {
+                self.kept_bt_devices
+                    .retain(|b| !b.mac.eq_ignore_ascii_case(mac));
+                self.kept_devices
+                    .retain(|d| !d.eq_ignore_ascii_case(output_name));
+                self.save();
+                false
+            } else {
+                self.kept_bt_devices.push(SavedBtDevice {
+                    mac: mac.to_string(),
+                    name: bt_name.to_string(),
+                });
+                self.save();
+                true
+            }
+        } else if let Some(idx) = self
+            .kept_devices
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case(output_name))
         {
             self.kept_devices.remove(idx);
             self.save();
             false
         } else {
-            self.kept_devices.push(name.to_string());
+            self.kept_devices.push(output_name.to_string());
+            self.save();
+            true
+        }
+    }
+
+    pub fn toggle_bt_device(
+        &mut self,
+        mac: &str,
+        bt_name: &str,
+        matched_output: Option<&str>,
+    ) -> bool {
+        let was_on = self.is_bt_kept(mac, bt_name, matched_output);
+        if was_on {
+            self.kept_bt_devices
+                .retain(|b| !b.mac.eq_ignore_ascii_case(mac));
+            if let Some(out) = matched_output {
+                self.kept_devices.retain(|d| !d.eq_ignore_ascii_case(out));
+            }
+            self.save();
+            false
+        } else {
+            self.kept_bt_devices.push(SavedBtDevice {
+                mac: mac.to_string(),
+                name: bt_name.to_string(),
+            });
             self.save();
             true
         }
@@ -153,12 +241,15 @@ impl AppConfig {
 
     pub fn remove_kept_device(&mut self, name: &str) {
         self.kept_devices.retain(|d| !d.eq_ignore_ascii_case(name));
+        self.kept_bt_devices
+            .retain(|b| !b.name.eq_ignore_ascii_case(name) && !b.mac.eq_ignore_ascii_case(name));
         self.save();
     }
 }
 
 #[cfg(target_os = "windows")]
 pub fn is_launch_at_startup_enabled() -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
     };
@@ -177,8 +268,7 @@ pub fn is_launch_at_startup_enabled() -> bool {
             Some(0),
             KEY_READ,
             &mut hkey,
-        )
-        .is_err()
+        ) != ERROR_SUCCESS
         {
             return false;
         }
@@ -189,8 +279,7 @@ pub fn is_launch_at_startup_enabled() -> bool {
             None,
             None,
             None,
-        )
-        .is_ok();
+        ) == ERROR_SUCCESS;
         let _ = RegCloseKey(hkey);
         exists
     }
@@ -198,6 +287,7 @@ pub fn is_launch_at_startup_enabled() -> bool {
 
 #[cfg(target_os = "windows")]
 pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
         RegOpenKeyExW, RegSetValueExW,
@@ -211,14 +301,16 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
 
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(
+        let open_err = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             Some(0),
             KEY_SET_VALUE,
             &mut hkey,
-        )
-        .map_err(|e| format!("Registry open failed: {e}"))?;
+        );
+        if open_err != ERROR_SUCCESS {
+            return Err(format!("Registry open failed: {open_err:?}"));
+        }
 
         let result = if enabled {
             let exe = std::env::current_exe()
@@ -226,8 +318,13 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
             let cmd = format!("\"{}\"\0", exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().collect();
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
-                .map_err(|e| format!("Registry write failed: {e}"))
+            let set_err =
+                RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+            if set_err == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("Registry write failed: {set_err:?}"))
+            }
         } else {
             let _ = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
             Ok(())

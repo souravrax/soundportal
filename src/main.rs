@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod bluetooth;
 mod config;
 mod tray;
 mod ui;

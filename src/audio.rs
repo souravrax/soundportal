@@ -1,3 +1,4 @@
+use crate::bluetooth::{BluetoothDeviceInfo, looks_like_boat_name, scan_paired_bluetooth_devices};
 use crate::config::{AppConfig, SignalMode, WaveformKind};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, DeviceType, InterfaceType, SampleFormat, Stream};
@@ -14,6 +15,11 @@ pub struct DetectedDevice {
     pub name: String,
     pub is_default: bool,
     pub is_bluetooth: bool,
+    pub is_boat: bool,
+    pub mac: Option<String>,
+    pub bt_name: Option<String>,
+    pub chipset: Option<String>,
+    pub bt_version: Option<String>,
     pub interface_label: String,
     pub device_type_label: String,
     pub is_kept: bool,
@@ -25,8 +31,21 @@ pub struct DetectedDevice {
 }
 
 #[derive(Debug, Clone)]
+pub struct BluetoothDeviceView {
+    pub info: BluetoothDeviceInfo,
+    pub matched_output_name: Option<String>,
+    pub is_kept: bool,
+    pub is_pulsing: bool,
+    pub is_streaming: bool,
+    pub last_pulse_secs_ago: Option<u64>,
+    pub pulse_count: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct AudioSnapshot {
     pub devices: Vec<DetectedDevice>,
+    pub bt_devices: Vec<BluetoothDeviceView>,
+    pub boat_count: usize,
     pub offline_kept_devices: Vec<String>,
     pub active_kept_count: usize,
     pub any_pulsing: bool,
@@ -51,6 +70,7 @@ struct DeviceRuntimeStats {
 
 struct SharedState {
     devices: Vec<RawDeviceInfo>,
+    paired_bt: Vec<BluetoothDeviceInfo>,
     stats: HashMap<String, DeviceRuntimeStats>,
     config: AppConfig,
 }
@@ -74,6 +94,7 @@ impl AudioEngine {
         let (tx, rx) = mpsc::channel::<AudioCommand>();
         let shared = Arc::new(Mutex::new(SharedState {
             devices: Vec::new(),
+            paired_bt: scan_paired_bluetooth_devices(),
             stats: HashMap::new(),
             config: initial_config.clone(),
         }));
@@ -113,17 +134,34 @@ impl AudioEngine {
     pub fn snapshot(&self) -> AudioSnapshot {
         let guard = self.shared.lock().unwrap();
         let now = Instant::now();
+
         let mut devices: Vec<DetectedDevice> = guard
             .devices
             .iter()
             .map(|raw| {
+                let matched_bt = match_bt_for_output(&raw.name, &guard.paired_bt);
                 let st = guard.stats.get(&raw.name);
-                let is_kept = guard.config.is_device_kept(&raw.name);
+                let is_kept = guard
+                    .config
+                    .is_device_kept(&raw.name, matched_bt.map(|b| b.mac.as_str()));
+                let is_boat = matched_bt.map(|b| b.is_boat).unwrap_or(false)
+                    || looks_like_boat_name(&raw.name);
+                let is_bluetooth = raw.is_bluetooth || matched_bt.is_some();
+
                 DetectedDevice {
                     name: raw.name.clone(),
                     is_default: raw.is_default,
-                    is_bluetooth: raw.is_bluetooth,
-                    interface_label: raw.interface_label.clone(),
+                    is_bluetooth,
+                    is_boat,
+                    mac: matched_bt.map(|b| b.mac.clone()),
+                    bt_name: matched_bt.map(|b| b.name.clone()),
+                    chipset: matched_bt.map(|b| b.manufacturer_name.clone()),
+                    bt_version: matched_bt.and_then(|b| b.bt_version.clone()),
+                    interface_label: if is_bluetooth {
+                        "Bluetooth".to_string()
+                    } else {
+                        raw.interface_label.clone()
+                    },
                     device_type_label: raw.device_type_label.clone(),
                     is_kept,
                     is_pulsing: st.map(|s| s.is_pulsing).unwrap_or(false),
@@ -137,19 +175,57 @@ impl AudioEngine {
             })
             .collect();
 
-        // Sort: kept first, then Bluetooth, then default, then alphabetically.
+        // Sort: kept first, then boAt, then Bluetooth, then default, then alphabetically.
         devices.sort_by(|a, b| {
             b.is_kept
                 .cmp(&a.is_kept)
+                .then_with(|| b.is_boat.cmp(&a.is_boat))
                 .then_with(|| b.is_bluetooth.cmp(&a.is_bluetooth))
                 .then_with(|| b.is_default.cmp(&a.is_default))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
+        let mut bt_devices: Vec<BluetoothDeviceView> = guard
+            .paired_bt
+            .iter()
+            .map(|bt| {
+                let matched_out = find_output_for_bt(bt, &devices);
+                let is_kept =
+                    guard
+                        .config
+                        .is_bt_kept(&bt.mac, &bt.name, matched_out.map(|d| d.name.as_str()));
+                BluetoothDeviceView {
+                    info: bt.clone(),
+                    matched_output_name: matched_out.map(|d| d.name.clone()),
+                    is_kept,
+                    is_pulsing: matched_out.map(|d| d.is_pulsing).unwrap_or(false),
+                    is_streaming: matched_out.map(|d| d.is_streaming).unwrap_or(false),
+                    last_pulse_secs_ago: matched_out.and_then(|d| d.last_pulse_secs_ago),
+                    pulse_count: matched_out.map(|d| d.pulse_count).unwrap_or(0),
+                }
+            })
+            .collect();
+
+        // Sort BT devices: boAt first, then online, then kept, then audio, then name.
+        bt_devices.sort_by(|a, b| {
+            b.info
+                .is_boat
+                .cmp(&a.info.is_boat)
+                .then_with(|| {
+                    b.matched_output_name
+                        .is_some()
+                        .cmp(&a.matched_output_name.is_some())
+                })
+                .then_with(|| b.is_kept.cmp(&a.is_kept))
+                .then_with(|| b.info.is_audio.cmp(&a.info.is_audio))
+                .then_with(|| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()))
+        });
+
+        let boat_count = bt_devices.iter().filter(|d| d.info.is_boat).count();
         let active_kept_count = devices.iter().filter(|d| d.is_kept).count();
         let any_pulsing = devices.iter().any(|d| d.is_pulsing);
 
-        let offline_kept_devices: Vec<String> = guard
+        let mut offline_kept_devices: Vec<String> = guard
             .config
             .kept_devices
             .iter()
@@ -161,13 +237,67 @@ impl AudioEngine {
             .cloned()
             .collect();
 
+        for saved_bt in &guard.config.kept_bt_devices {
+            let online = devices.iter().any(|d| {
+                d.mac
+                    .as_deref()
+                    .map(|m| m.eq_ignore_ascii_case(&saved_bt.mac))
+                    .unwrap_or(false)
+                    || d.name
+                        .to_lowercase()
+                        .contains(&saved_bt.name.to_lowercase())
+            });
+            if !online {
+                offline_kept_devices.push(format!("{} ({})", saved_bt.name, saved_bt.mac));
+            }
+        }
+
         AudioSnapshot {
             devices,
+            bt_devices,
+            boat_count,
             offline_kept_devices,
             active_kept_count,
             any_pulsing,
         }
     }
+}
+
+fn match_bt_for_output<'a>(
+    output_name: &str,
+    paired_bt: &'a [BluetoothDeviceInfo],
+) -> Option<&'a BluetoothDeviceInfo> {
+    let lower_out = output_name.to_lowercase();
+    paired_bt
+        .iter()
+        .filter(|bt| {
+            let lower_bt = bt.name.to_lowercase();
+            lower_bt.len() >= 3 && lower_out.contains(&lower_bt)
+        })
+        .max_by_key(|bt| bt.name.len())
+}
+
+fn find_output_for_bt<'a>(
+    bt: &BluetoothDeviceInfo,
+    outputs: &'a [DetectedDevice],
+) -> Option<&'a DetectedDevice> {
+    let lower_bt = bt.name.to_lowercase();
+    // Prefer stereo/speakers/headphones endpoint over Hands-Free AG if both exist.
+    outputs
+        .iter()
+        .filter(|d| {
+            d.mac
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case(&bt.mac))
+                .unwrap_or(false)
+                || (lower_bt.len() >= 3 && d.name.to_lowercase().contains(&lower_bt))
+        })
+        .max_by_key(|d| {
+            let lower = d.name.to_lowercase();
+            let not_handsfree = if lower.contains("hands-free") { 0 } else { 2 };
+            let default_bonus = if d.is_default { 1 } else { 0 };
+            not_handsfree + default_bonus
+        })
 }
 
 struct ContinuousHolder {
@@ -181,11 +311,15 @@ fn run_worker(rx: Receiver<AudioCommand>, shared: Arc<Mutex<SharedState>>, mut c
     let mut last_scan = Instant::now() - Duration::from_secs(60);
 
     loop {
-        // Drain pending commands with a short wait so periodic checks stay responsive.
         match rx.recv_timeout(Duration::from_millis(400)) {
             Ok(cmd) => {
-                if handle_command(cmd, &mut config, &shared, &mut continuous_streams, &mut last_scan)
-                {
+                if handle_command(
+                    cmd,
+                    &mut config,
+                    &shared,
+                    &mut continuous_streams,
+                    &mut last_scan,
+                ) {
                     break;
                 }
                 while let Ok(more) = rx.try_recv() {
@@ -204,13 +338,11 @@ fn run_worker(rx: Receiver<AudioCommand>, shared: Arc<Mutex<SharedState>>, mut c
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        // Rescan Windows audio devices every 3 seconds.
         if last_scan.elapsed() >= Duration::from_secs(3) {
             refresh_devices(&shared);
             last_scan = Instant::now();
         }
 
-        // Sync continuous streams or schedule periodic pulses.
         reconcile_keep_alive(&config, &shared, &mut continuous_streams);
     }
 
@@ -230,11 +362,12 @@ fn handle_command(
             if let Ok(mut g) = shared.lock() {
                 g.config = config.clone();
             }
-            // Tear down continuous streams whose params or enabled state changed.
+            let paired_bt = shared.lock().unwrap().paired_bt.clone();
             continuous_streams.retain(|name, holder| {
+                let mac = match_bt_for_output(name, &paired_bt).map(|b| b.mac.as_str());
                 config.keep_alive_enabled
                     && config.signal_mode == SignalMode::Continuous
-                    && config.is_device_kept(name)
+                    && config.is_device_kept(name, mac)
                     && holder.waveform == config.waveform
                     && (holder.amplitude - config.amplitude).abs() < 0.0001
             });
@@ -256,7 +389,11 @@ fn handle_command(
                 let g = shared.lock().unwrap();
                 g.devices
                     .iter()
-                    .filter(|d| config.is_device_kept(&d.name))
+                    .filter(|d| {
+                        let mac =
+                            match_bt_for_output(&d.name, &g.paired_bt).map(|b| b.mac.as_str());
+                        config.is_device_kept(&d.name, mac)
+                    })
                     .map(|d| d.name.clone())
                     .collect()
             };
@@ -321,15 +458,17 @@ fn refresh_devices(shared: &Arc<Mutex<SharedState>>) {
         }
     }
 
+    let paired_bt = scan_paired_bluetooth_devices();
+
     if let Ok(mut g) = shared.lock() {
         g.devices = found;
+        g.paired_bt = paired_bt;
     }
 }
 
 fn looks_like_bluetooth_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.contains("aavante")
-        || lower.contains("boat")
+    looks_like_boat_name(name)
         || lower.contains("bluetooth")
         || lower.contains("hands-free")
         || lower.contains("wh-")
@@ -352,7 +491,10 @@ fn reconcile_keep_alive(
         let g = shared.lock().unwrap();
         g.devices
             .iter()
-            .filter(|d| config.is_device_kept(&d.name))
+            .filter(|d| {
+                let mac = match_bt_for_output(&d.name, &g.paired_bt).map(|b| b.mac.as_str());
+                config.is_device_kept(&d.name, mac)
+            })
             .map(|d| d.name.clone())
             .collect()
     };
@@ -369,14 +511,12 @@ fn reconcile_keep_alive(
 
     match config.signal_mode {
         SignalMode::Continuous => {
-            // Remove disconnected or untoggled streams.
             continuous_streams.retain(|name, _| {
                 connected_kept
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(name.as_str()))
             });
 
-            // Open streams for any enabled connected device missing one.
             for name in &connected_kept {
                 if !continuous_streams.contains_key(name) {
                     match open_continuous_stream(name, config.waveform, config.amplitude) {
@@ -531,7 +671,6 @@ fn play_single_pulse(
             return 0.0;
         }
         let progress = frame_idx as f32 / total_frames as f32;
-        // Smooth Hann fade-in & fade-out prevents any audible click or pop.
         let envelope = 0.5 * (1.0 - (2.0 * PI * progress).cos());
         let t = frame_idx as f32 / sample_rate;
         frame_idx += 1;
@@ -550,9 +689,7 @@ fn play_single_pulse(
         (raw * amplitude * envelope).clamp(-0.25, 0.25)
     };
 
-    let err_fn = |err| {
-        let _ = err;
-    };
+    let err_fn = |_err| {};
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
@@ -653,9 +790,7 @@ fn open_continuous_stream(
         (raw * gain).clamp(-0.1, 0.1)
     };
 
-    let err_fn = |err| {
-        let _ = err;
-    };
+    let err_fn = |_err| {};
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
